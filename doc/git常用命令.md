@@ -17,12 +17,12 @@ cd /home/data/models/ldy/6_AnomalyCLIP
   git commit -m "Initial commit"
 
   # 撤销到工作区
-  git reset --hard --HEAD~1
+  git reset --hard HEAD~1
 
 
   # 5. 绑定你自己的 GitHub 仓库
   git branch -M main
   git remote add origin git@github.com:<你的用户名>/<你的仓库名>.git
-
+ git remote add origin git@github.com:WILL-yy/AD-CLIP.git
   # 6. 推送
   git push -u origin main
