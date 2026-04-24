@@ -2,7 +2,11 @@ import AnomalyCLIP_lib
 import torch
 import argparse
 import torch.nn.functional as F
-from prompt_ensemble import AnomalyCLIP_PromptLearner
+from prompt_ensemble import (
+    AnomalyCLIP_PromptLearner,
+    aggregate_prompt_text_features,
+    encode_prompt_text_features,
+)
 from PIL import Image
 
 import os
@@ -47,8 +51,17 @@ def test(args):
     image_path = args.image_path
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    checkpoint = torch.load(args.checkpoint_path, map_location=device)
+    prompt_mode = args.prompt_mode
+    if prompt_mode == "auto":
+        prompt_mode = checkpoint.get("prompt_mode", "single")
 
-    AnomalyCLIP_parameters = {"Prompt_length": args.n_ctx, "learnabel_text_embedding_depth": args.depth, "learnabel_text_embedding_length": args.t_n_ctx}
+    AnomalyCLIP_parameters = {
+        "Prompt_length": args.n_ctx,
+        "learnabel_text_embedding_depth": args.depth,
+        "learnabel_text_embedding_length": args.t_n_ctx,
+        "prompt_mode": prompt_mode,
+    }
     
     model, _ = AnomalyCLIP_lib.load("ViT-L/14@336px", device=device, design_details = AnomalyCLIP_parameters)
     model.eval()
@@ -57,16 +70,13 @@ def test(args):
 
 
     prompt_learner = AnomalyCLIP_PromptLearner(model.to("cpu"), AnomalyCLIP_parameters)
-    checkpoint = torch.load(args.checkpoint_path)
     prompt_learner.load_state_dict(checkpoint["prompt_learner"])
     prompt_learner.to(device)
     model.to(device)
     model.visual.DAPM_replace(DPAM_layer = 20)
 
-    prompts, tokenized_prompts, compound_prompts_text = prompt_learner(cls_id = None)
-    text_features = model.encode_text_learn(prompts, tokenized_prompts, compound_prompts_text).float()
-    text_features = torch.stack(torch.chunk(text_features, dim = 0, chunks = 2), dim = 1)
-    text_features = text_features/text_features.norm(dim=-1, keepdim=True)
+    prompt_text_features = encode_prompt_text_features(model, prompt_learner)
+    text_features = aggregate_prompt_text_features(prompt_text_features)
 
     img = Image.open(image_path)
     img = preprocess(img)
@@ -113,6 +123,7 @@ if __name__ == '__main__':
     parser.add_argument("--feature_map_layer", type=int,  nargs="+", default=[0, 1, 2, 3], help="zero shot")
     parser.add_argument("--seed", type=int, default=111, help="random seed")
     parser.add_argument("--sigma", type=int, default=4, help="zero shot")
+    parser.add_argument("--prompt_mode", type=str, default="auto", choices=["auto", "single", "multi"], help="prompt bank size used for inference; auto reads checkpoint metadata when available")
     
     args = parser.parse_args()
     print(args)

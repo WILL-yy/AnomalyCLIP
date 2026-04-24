@@ -3,3 +3,4 @@
 *.pyc
 AnomalyCLIP/results/
 AnomalyCLIP/checkpoints/
+codex-proxy.sh

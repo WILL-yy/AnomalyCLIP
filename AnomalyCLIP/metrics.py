@@ -43,7 +43,7 @@ def image_level_metrics(results, obj, metric):
     # table.append(str(np.round(performance * 100, decimals=1)))
 
 
-def pixel_level_metrics(results, obj, metric):
+def pixel_level_metrics(results, obj, metric, pro_max_step=200):
     gt = results[obj]['imgs_masks']
     pr = results[obj]['anomaly_maps']
     gt = np.array(gt)
@@ -55,6 +55,6 @@ def pixel_level_metrics(results, obj, metric):
             gt = gt.squeeze(1)
         if len(pr.shape) == 4:
             pr = pr.squeeze(1)
-        performance = cal_pro_score(gt, pr)
+        performance = cal_pro_score(gt, pr, max_step=pro_max_step)
     return performance
     

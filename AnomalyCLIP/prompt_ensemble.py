@@ -11,6 +11,86 @@ import torch.nn as nn
 
 _tokenizer = _Tokenizer()
 
+DEFAULT_NORMAL_STATES = [
+    "{}",
+    "flawless {}",
+    "perfect {}",
+    "unblemished {}",
+    "{} without flaw",
+    "{} without defect",
+    "{} without damage",
+]
+
+DEFAULT_ABNORMAL_STATES = [
+    "damaged {}",
+    "broken {}",
+    "{} with flaw",
+    "{} with defect",
+    "{} with damage",
+]
+
+
+def get_prompt_state_lists(prompt_mode):
+    if prompt_mode == "single":
+        return ["{}"], ["damaged {}"]
+    if prompt_mode == "multi":
+        return list(DEFAULT_NORMAL_STATES), list(DEFAULT_ABNORMAL_STATES)
+    raise ValueError(f"Unsupported prompt_mode: {prompt_mode}")
+
+
+def encode_prompt_text_features(model, prompt_learner):
+    prompts, tokenized_prompts, compound_prompts_text = prompt_learner(cls_id=None)
+    text_features = model.encode_text_learn(prompts, tokenized_prompts, compound_prompts_text).float()
+    text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+
+    normal_count = prompt_learner.n_cls * prompt_learner.normal_num
+    abnormal_count = prompt_learner.n_cls * prompt_learner.anormaly_num
+
+    normal_features = text_features[:normal_count].reshape(
+        prompt_learner.n_cls, prompt_learner.normal_num, -1
+    )
+    abnormal_features = text_features[normal_count : normal_count + abnormal_count].reshape(
+        prompt_learner.n_cls, prompt_learner.anormaly_num, -1
+    )
+
+    return {
+        "normal": normal_features,
+        "abnormal": abnormal_features,
+    }
+
+
+def aggregate_prompt_text_features(prompt_text_features, normal_weights=None, abnormal_weights=None):
+    normal_features = prompt_text_features["normal"]
+    abnormal_features = prompt_text_features["abnormal"]
+    device = normal_features.device
+    dtype = normal_features.dtype
+
+    if normal_weights is None:
+        normal_weights = torch.full(
+            (normal_features.shape[0], normal_features.shape[1]),
+            1.0 / normal_features.shape[1],
+            device=device,
+            dtype=dtype,
+        )
+    if abnormal_weights is None:
+        abnormal_weights = torch.full(
+            (abnormal_features.shape[0], abnormal_features.shape[1]),
+            1.0 / abnormal_features.shape[1],
+            device=device,
+            dtype=dtype,
+        )
+
+    if normal_weights.dim() == 1:
+        normal_weights = normal_weights.unsqueeze(0)
+    if abnormal_weights.dim() == 1:
+        abnormal_weights = abnormal_weights.unsqueeze(0)
+
+    aggregated_normal = (normal_weights.unsqueeze(-1) * normal_features).sum(dim=1)
+    aggregated_abnormal = (abnormal_weights.unsqueeze(-1) * abnormal_features).sum(dim=1)
+    aggregated = torch.stack([aggregated_normal, aggregated_abnormal], dim=1)
+    aggregated = aggregated / aggregated.norm(dim=-1, keepdim=True)
+    return aggregated
+
 
 def tokenize(texts: Union[str, List[str]], context_length: int = 77, truncate: bool = False) -> Union[torch.IntTensor, torch.LongTensor]:
     """
@@ -55,8 +135,8 @@ def tokenize(texts: Union[str, List[str]], context_length: int = 77, truncate: b
     return result
 
 def encode_text_with_prompt_ensemble(model, texts, device):
-    prompt_normal = ['{}', 'flawless {}', 'perfect {}', 'unblemished {}', '{} without flaw', '{} without defect', '{} without damage']
-    prompt_abnormal = ['damaged {}', 'broken {}', '{} with flaw', '{} with defect', '{} with damage']
+    prompt_normal = DEFAULT_NORMAL_STATES
+    prompt_abnormal = DEFAULT_ABNORMAL_STATES
     prompt_state = [prompt_normal, prompt_abnormal]
     prompt_templates = ['a bad photo of a {}.', 'a low resolution photo of the {}.', 'a bad photo of the {}.', 'a cropped photo of the {}.', 'a bright photo of a {}.', 'a dark photo of the {}.', 'a photo of my {}.', 'a photo of the cool {}.', 'a close-up photo of a {}.', 'a black and white photo of the {}.', 'a bright photo of the {}.', 'a cropped photo of a {}.', 'a jpeg corrupted photo of a {}.', 'a blurry photo of the {}.', 'a photo of the {}.', 'a good photo of the {}.', 'a photo of one {}.', 'a close-up photo of the {}.', 'a photo of a {}.', 'a low resolution photo of a {}.', 'a photo of a large {}.', 'a blurry photo of a {}.', 'a jpeg corrupted photo of the {}.', 'a good photo of a {}.', 'a photo of the small {}.', 'a photo of the large {}.', 'a black and white photo of a {}.', 'a dark photo of a {}.', 'a photo of a cool {}.', 'a photo of a small {}.', 'there is a {} in the scene.', 'there is the {} in the scene.', 'this is a {} in the scene.', 'this is the {} in the scene.', 'this is one {} in the scene.']
 
@@ -87,6 +167,7 @@ class AnomalyCLIP_PromptLearner(nn.Module):
         super().__init__()
         classnames = ["object"]
         self.n_cls = len(classnames)
+        self.prompt_mode = design_details.get("prompt_mode", "single")
         self.n_ctx = design_details["Prompt_length"]
         n_ctx_pos = self.n_ctx
         n_ctx_neg = self.n_ctx
@@ -100,13 +181,7 @@ class AnomalyCLIP_PromptLearner(nn.Module):
         
         self.classnames = classnames
 
-        self.state_normal_list = [
-            "{}",
-        ]
-
-        self.state_anomaly_list = [
-            "damaged {}",
-        ]
+        self.state_normal_list, self.state_anomaly_list = get_prompt_state_lists(self.prompt_mode)
         
         normal_num = len(self.state_normal_list)
         anormaly_num = len(self.state_anomaly_list)

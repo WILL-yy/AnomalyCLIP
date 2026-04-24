@@ -2,7 +2,12 @@ import AnomalyCLIP_lib
 import torch
 import argparse
 import torch.nn.functional as F
-from prompt_ensemble import AnomalyCLIP_PromptLearner
+from prompt_ensemble import (
+    AnomalyCLIP_PromptLearner,
+    aggregate_prompt_text_features,
+    encode_prompt_text_features,
+)
+from prompt_reweighting import build_prompt_banks, estimate_product_reliability_text_features
 from loss import FocalLoss, BinaryDiceLoss
 from utils import normalize
 from dataset import Dataset
@@ -37,8 +42,19 @@ def test(args):
 
     logger = get_logger(args.save_path)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    checkpoint = torch.load(args.checkpoint_path, map_location=device)
 
-    AnomalyCLIP_parameters = {"Prompt_length": args.n_ctx, "learnabel_text_embedding_depth": args.depth, "learnabel_text_embedding_length": args.t_n_ctx}
+    prompt_mode = args.prompt_mode
+    if prompt_mode == "auto":
+        prompt_mode = checkpoint.get("prompt_mode", "single")
+    logger.info("Using prompt_mode=%s", prompt_mode)
+
+    AnomalyCLIP_parameters = {
+        "Prompt_length": args.n_ctx,
+        "learnabel_text_embedding_depth": args.depth,
+        "learnabel_text_embedding_length": args.t_n_ctx,
+        "prompt_mode": prompt_mode,
+    }
     
     model, _ = AnomalyCLIP_lib.load("ViT-L/14@336px", device=device, design_details = AnomalyCLIP_parameters, download_root=args.clip_cache_path)
     model.eval()
@@ -64,16 +80,38 @@ def test(args):
         metrics[obj]['image-ap'] = 0
 
     prompt_learner = AnomalyCLIP_PromptLearner(model.to("cpu"), AnomalyCLIP_parameters)
-    checkpoint = torch.load(args.checkpoint_path, map_location=device)
     prompt_learner.load_state_dict(checkpoint["prompt_learner"])
     prompt_learner.to(device)
     model.to(device)
     model.visual.DAPM_replace(DPAM_layer = 20)
 
-    prompts, tokenized_prompts, compound_prompts_text = prompt_learner(cls_id = None)
-    text_features = model.encode_text_learn(prompts, tokenized_prompts, compound_prompts_text).float()
-    text_features = torch.stack(torch.chunk(text_features, dim = 0, chunks = 2), dim = 1)
-    text_features = text_features/text_features.norm(dim=-1, keepdim=True)
+    prompt_text_features = encode_prompt_text_features(model, prompt_learner)
+    text_features = aggregate_prompt_text_features(prompt_text_features)
+    base_text_features = text_features.clone()
+
+    class_text_features = None
+    if args.enable_carprt:
+        prompt_banks = build_prompt_banks(
+            clip_model=model,
+            prompt_learner=prompt_learner,
+            object_names=obj_list,
+            shared_object_token=args.carprt_object_token,
+        )
+        class_text_features, _ = estimate_product_reliability_text_features(
+            dataloader=test_dataloader,
+            clip_model=model,
+            prompt_banks=prompt_banks,
+            features_list=features_list,
+            feature_map_start=args.feature_map_layer[0],
+            dpam_layer=20,
+            pseudo_normal_ratio=args.carprt_pseudo_normal_ratio,
+            lambda_normal=args.carprt_lambda_normal,
+            lambda_abnormal=args.carprt_lambda_abnormal,
+            tau_normal=args.carprt_tau_normal if args.carprt_tau_normal is not None else args.carprt_temp,
+            tau_abnormal=args.carprt_tau_abnormal if args.carprt_tau_abnormal is not None else args.carprt_temp,
+            patch_topk=args.carprt_patch_topk,
+            logger=logger,
+        )
 
 
     model.to(device)
@@ -90,14 +128,28 @@ def test(args):
             image_features, patch_features = model.encode_image(image, features_list, DPAM_layer = 20)
             image_features = image_features / image_features.norm(dim=-1, keepdim=True)
 
-            text_probs = image_features @ text_features.permute(0, 2, 1)
+            current_text_features = base_text_features
+            if class_text_features is not None:
+                calibrated_text_features = class_text_features[cls_name[0]].unsqueeze(0)
+                fused_normal = (
+                    (1 - args.fusion_gamma_normal) * base_text_features[:, 0, :]
+                    + args.fusion_gamma_normal * calibrated_text_features[:, 0, :]
+                )
+                fused_abnormal = (
+                    (1 - args.fusion_gamma_abnormal) * base_text_features[:, 1, :]
+                    + args.fusion_gamma_abnormal * calibrated_text_features[:, 1, :]
+                )
+                current_text_features = torch.stack([fused_normal, fused_abnormal], dim=1)
+                current_text_features = current_text_features / current_text_features.norm(dim=-1, keepdim=True)
+
+            text_probs = image_features @ current_text_features.permute(0, 2, 1)
             text_probs = (text_probs/0.07).softmax(-1)
             text_probs = text_probs[:, 0, 1]
             anomaly_map_list = []
             for idx, patch_feature in enumerate(patch_features):
                 if idx >= args.feature_map_layer[0]:
                     patch_feature = patch_feature/ patch_feature.norm(dim = -1, keepdim = True)
-                    similarity, _ = AnomalyCLIP_lib.compute_similarity(patch_feature, text_features[0])
+                    similarity, _ = AnomalyCLIP_lib.compute_similarity(patch_feature, current_text_features[0])
                     similarity_map = AnomalyCLIP_lib.get_similarity_map(similarity[:, 1:, :], args.image_size)
                     anomaly_map = (similarity_map[...,1] + 1 - similarity_map[...,0])/2.0
                     # The following code is equivalent. 
@@ -117,11 +169,12 @@ def test(args):
     image_ap_list = []
     pixel_auroc_list = []
     pixel_aupro_list = []
-    for obj in obj_list:
+    for obj_idx, obj in enumerate(tqdm(obj_list, desc="Computing metrics"), start=1):
         table = []
         table.append(obj)
         results[obj]['imgs_masks'] = torch.cat(results[obj]['imgs_masks'])
         results[obj]['anomaly_maps'] = torch.cat(results[obj]['anomaly_maps']).detach().cpu().numpy()
+        logger.info("Computing metrics for %s (%d/%d)", obj, obj_idx, len(obj_list))
         if args.metrics == 'image-level':
             image_auroc = image_level_metrics(results, obj, "image-auroc")
             image_ap = image_level_metrics(results, obj, "image-ap")
@@ -131,7 +184,7 @@ def test(args):
             image_ap_list.append(image_ap) 
         elif args.metrics == 'pixel-level':
             pixel_auroc = pixel_level_metrics(results, obj, "pixel-auroc")
-            pixel_aupro = pixel_level_metrics(results, obj, "pixel-aupro")
+            pixel_aupro = pixel_level_metrics(results, obj, "pixel-aupro", pro_max_step=args.pro_max_step)
             table.append(str(np.round(pixel_auroc * 100, decimals=1)))
             table.append(str(np.round(pixel_aupro * 100, decimals=1)))
             pixel_auroc_list.append(pixel_auroc)
@@ -140,7 +193,7 @@ def test(args):
             image_auroc = image_level_metrics(results, obj, "image-auroc")
             image_ap = image_level_metrics(results, obj, "image-ap")
             pixel_auroc = pixel_level_metrics(results, obj, "pixel-auroc")
-            pixel_aupro = pixel_level_metrics(results, obj, "pixel-aupro")
+            pixel_aupro = pixel_level_metrics(results, obj, "pixel-aupro", pro_max_step=args.pro_max_step)
             table.append(str(np.round(pixel_auroc * 100, decimals=1)))
             table.append(str(np.round(pixel_aupro * 100, decimals=1)))
             table.append(str(np.round(image_auroc * 100, decimals=1)))
@@ -191,6 +244,20 @@ if __name__ == '__main__':
     parser.add_argument("--metrics", type=str, default='image-pixel-level')
     parser.add_argument("--seed", type=int, default=111, help="random seed")
     parser.add_argument("--sigma", type=int, default=4, help="zero shot")
+    parser.add_argument("--pro_max_step", type=int, default=200, help="number of thresholds used for PRO computation")
+    parser.add_argument("--prompt_mode", type=str, default="auto", choices=["auto", "single", "multi"], help="prompt bank size used for inference; auto reads checkpoint metadata when available")
+    parser.add_argument("--enable_carprt", action="store_true", help="enable class-aware prompt reweighting during inference")
+    parser.add_argument("--carprt_temp", type=float, default=1.0, help="shared fallback temperature for prompt weights")
+    parser.add_argument("--carprt_tau_normal", type=float, default=None, help="temperature for normal prompt weights")
+    parser.add_argument("--carprt_tau_abnormal", type=float, default=None, help="temperature for abnormal prompt weights")
+    parser.add_argument("--carprt_lambda_normal", type=float, default=0.3, help="stability penalty weight for normal prompt reliability")
+    parser.add_argument("--carprt_lambda_abnormal", type=float, default=0.3, help="patch false-positive penalty weight for abnormal prompt reliability")
+    parser.add_argument("--carprt_pseudo_normal_ratio", type=float, default=0.3, help="top-rho ratio or percentage used to mine pseudo-normal samples")
+    parser.add_argument("--carprt_patch_topk", type=float, default=0.01, help="top-k patch ratio or count used in abnormal prompt reliability")
+    parser.add_argument("--carprt_object_token", type=str, default=None, help="optional shared token for all products; default uses each cls_name")
+    parser.add_argument("--carprt_logit_scale", type=float, default=0.07, help="deprecated; kept only for backward CLI compatibility")
+    parser.add_argument("--fusion_gamma_normal", type=float, default=1.0, help="residual fusion weight for calibrated normal prototype")
+    parser.add_argument("--fusion_gamma_abnormal", type=float, default=1.0, help="residual fusion weight for calibrated abnormal prototype")
     
     args = parser.parse_args()
     print(args)

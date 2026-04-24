@@ -2,7 +2,11 @@ import AnomalyCLIP_lib
 import torch
 import argparse
 import torch.nn.functional as F
-from prompt_ensemble import AnomalyCLIP_PromptLearner
+from prompt_ensemble import (
+    AnomalyCLIP_PromptLearner,
+    aggregate_prompt_text_features,
+    encode_prompt_text_features,
+)
 from loss import FocalLoss, BinaryDiceLoss
 from utils import normalize
 from dataset import Dataset
@@ -27,9 +31,19 @@ def train(args):
     preprocess, target_transform = get_transform(args)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    AnomalyCLIP_parameters = {"Prompt_length": args.n_ctx, "learnabel_text_embedding_depth": args.depth, "learnabel_text_embedding_length": args.t_n_ctx}
+    AnomalyCLIP_parameters = {
+        "Prompt_length": args.n_ctx,
+        "learnabel_text_embedding_depth": args.depth,
+        "learnabel_text_embedding_length": args.t_n_ctx,
+        "prompt_mode": args.prompt_mode,
+    }
 
-    model, _ = AnomalyCLIP_lib.load("ViT-L/14@336px", device=device, design_details = AnomalyCLIP_parameters)
+    model, _ = AnomalyCLIP_lib.load(
+        "ViT-L/14@336px",
+        device=device,
+        design_details=AnomalyCLIP_parameters,
+        download_root=args.clip_cache_path,
+    )
     model.eval()
 
     train_data = Dataset(root=args.train_data_path, transform=preprocess, target_transform=target_transform, dataset_name = args.dataset)
@@ -74,10 +88,8 @@ def train(args):
                 image_features = image_features / image_features.norm(dim=-1, keepdim=True)
                     
            ####################################
-            prompts, tokenized_prompts, compound_prompts_text = prompt_learner(cls_id = None)
-            text_features = model.encode_text_learn(prompts, tokenized_prompts, compound_prompts_text).float()
-            text_features = torch.stack(torch.chunk(text_features, dim = 0, chunks = 2), dim = 1)
-            text_features = text_features/text_features.norm(dim=-1, keepdim=True)
+            prompt_text_features = encode_prompt_text_features(model, prompt_learner)
+            text_features = aggregate_prompt_text_features(prompt_text_features)
             # Apply DPAM surgery
             text_probs = image_features.unsqueeze(1) @ text_features.permute(0, 2, 1)
             text_probs = text_probs[:, 0, ...]/0.07
@@ -111,12 +123,21 @@ def train(args):
         # save model
         if (epoch + 1) % args.save_freq == 0:
             ckp_path = os.path.join(args.save_path, 'epoch_' + str(epoch + 1) + '.pth')
-            torch.save({"prompt_learner": prompt_learner.state_dict()}, ckp_path)
+            torch.save(
+                {
+                    "prompt_learner": prompt_learner.state_dict(),
+                    "prompt_mode": args.prompt_mode,
+                    "state_normal_list": prompt_learner.state_normal_list,
+                    "state_anomaly_list": prompt_learner.state_anomaly_list,
+                },
+                ckp_path,
+            )
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser("AnomalyCLIP", add_help=True)
     parser.add_argument("--train_data_path", type=str, default="./data/visa", help="train dataset path")
     parser.add_argument("--save_path", type=str, default='./checkpoint', help='path to save results')
+    parser.add_argument("--clip_cache_path", type=str, default=None, help='path to CLIP model cache')
 
 
     parser.add_argument("--dataset", type=str, default='mvtec', help="train dataset name")
@@ -126,6 +147,7 @@ if __name__ == '__main__':
     parser.add_argument("--t_n_ctx", type=int, default=4, help="zero shot")
     parser.add_argument("--feature_map_layer", type=int, nargs="+", default=[0, 1, 2, 3], help="zero shot")
     parser.add_argument("--features_list", type=int, nargs="+", default=[6, 12, 18, 24], help="features used")
+    parser.add_argument("--prompt_mode", type=str, default="single", choices=["single", "multi"], help="prompt bank size used for training")
 
     parser.add_argument("--epoch", type=int, default=15, help="epochs")
     parser.add_argument("--learning_rate", type=float, default=0.001, help="learning rate")
