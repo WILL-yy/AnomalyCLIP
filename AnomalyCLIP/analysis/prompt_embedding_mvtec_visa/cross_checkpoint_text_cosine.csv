@@ -1,0 +1,2 @@
+left_ckpt,right_ckpt,normal_proto_cos,abnormal_proto_cos,left_normal_right_abnormal_cos,left_abnormal_right_normal_cos
+visa_trained,mvtec_trained,0.6542987823486328,0.666576623916626,-0.5968416929244995,-0.5841671228408813

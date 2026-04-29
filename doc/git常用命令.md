@@ -18,6 +18,15 @@ cd /home/data/models/ldy/6_AnomalyCLIP
 
   # 撤销到工作区
   git reset --hard HEAD~1
+  # 撤销修改
+  git restore .gitignore
+# 把修改的文件放到“抽屉”，回到未修改的状态
+git stash push -m "wrong direction backup" -- \
+>   AnomalyCLIP_lib/model_load.py \
+>   prompt_ensemble.py \
+>   prompt_reweighting.py \
+>   test.py \
+>   test_one_example.py
 
 
   # 5. 绑定你自己的 GitHub 仓库

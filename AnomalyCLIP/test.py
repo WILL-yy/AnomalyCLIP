@@ -8,6 +8,7 @@ from prompt_ensemble import (
     encode_prompt_text_features,
 )
 from prompt_reweighting import build_prompt_banks, estimate_product_reliability_text_features
+from perturbation_bank import build_perturbation_banks, estimate_perturbation_text_features
 from loss import FocalLoss, BinaryDiceLoss
 from utils import normalize
 from dataset import Dataset
@@ -90,7 +91,42 @@ def test(args):
     base_text_features = text_features.clone()
 
     class_text_features = None
-    if args.enable_carprt:
+    if args.enable_perturbation_bank:
+        if args.enable_carprt:
+            logger.info("Both --enable_perturbation_bank and --enable_carprt are set; perturbation bank overrides CARPRT.")
+        perturbation_banks = build_perturbation_banks(
+            clip_model=model,
+            prompt_learner=prompt_learner,
+            object_names=obj_list,
+            base_text_features=base_text_features,
+            candidate_types=args.perturb_candidate_types,
+            alias_mode=args.perturb_alias_mode,
+        )
+        class_text_features, _ = estimate_perturbation_text_features(
+            dataloader=test_dataloader,
+            clip_model=model,
+            perturbation_banks=perturbation_banks,
+            base_text_features=base_text_features,
+            features_list=features_list,
+            feature_map_start=args.feature_map_layer[0],
+            dpam_layer=20,
+            pseudo_normal_ratio=args.perturb_pseudo_normal_ratio,
+            pseudo_anomaly_ratio=args.perturb_pseudo_anomaly_ratio,
+            patch_topk=args.perturb_patch_topk,
+            temperature=args.perturb_temperature,
+            normal_penalty_weight=args.perturb_normal_penalty,
+            activation_penalty_weight=args.perturb_activation_penalty,
+            normal_tail_penalty_weight=args.perturb_normal_tail_penalty,
+            normal_tail_ratio=args.perturb_normal_tail_ratio,
+            locality_weight=args.perturb_locality_weight,
+            instability_penalty_weight=args.perturb_instability_penalty,
+            min_corr=args.perturb_min_corr,
+            min_gain=args.perturb_min_gain,
+            base_min_sep=args.perturb_base_min_sep,
+            base_min_zgap=args.perturb_base_min_zgap,
+            logger=logger,
+        )
+    elif args.enable_carprt:
         prompt_banks = build_prompt_banks(
             clip_model=model,
             prompt_learner=prompt_learner,
@@ -258,6 +294,23 @@ if __name__ == '__main__':
     parser.add_argument("--carprt_logit_scale", type=float, default=0.07, help="deprecated; kept only for backward CLI compatibility")
     parser.add_argument("--fusion_gamma_normal", type=float, default=1.0, help="residual fusion weight for calibrated normal prototype")
     parser.add_argument("--fusion_gamma_abnormal", type=float, default=1.0, help="residual fusion weight for calibrated abnormal prototype")
+    parser.add_argument("--enable_perturbation_bank", action="store_true", help="enable test-time abnormal prototype perturbation bank selection")
+    parser.add_argument("--perturb_candidate_types", type=str, default=None, help="comma-separated perturbation candidates; base is always included; default: product_slot0,product_perslot,alias_slot0,anchors")
+    parser.add_argument("--perturb_alias_mode", type=str, default="auto", choices=["auto", "none"], help="whether to use built-in class-name aliases for perturbation candidates")
+    parser.add_argument("--perturb_pseudo_normal_ratio", type=float, default=0.3, help="lowest base-score ratio used as pseudo-normal samples")
+    parser.add_argument("--perturb_pseudo_anomaly_ratio", type=float, default=0.1, help="highest base-score ratio used as pseudo-anomaly samples")
+    parser.add_argument("--perturb_patch_topk", type=float, default=0.01, help="top-k patch ratio or count used in perturbation reliability")
+    parser.add_argument("--perturb_temperature", type=float, default=0.07, help="temperature used to compute candidate image-level anomaly probabilities")
+    parser.add_argument("--perturb_normal_penalty", type=float, default=1.0, help="penalty for increasing pseudo-normal image anomaly scores")
+    parser.add_argument("--perturb_activation_penalty", type=float, default=0.5, help="penalty for increasing pseudo-normal patch activation")
+    parser.add_argument("--perturb_normal_tail_penalty", type=float, default=1.0, help="penalty for increasing high-score pseudo-normal tail")
+    parser.add_argument("--perturb_normal_tail_ratio", type=float, default=0.1, help="tail ratio used for pseudo-normal high-score penalties")
+    parser.add_argument("--perturb_locality_weight", type=float, default=0.5, help="reward for increasing pseudo-anomaly topk-minus-mean patch locality")
+    parser.add_argument("--perturb_instability_penalty", type=float, default=0.0, help="penalty for low correlation with base ranking")
+    parser.add_argument("--perturb_min_corr", type=float, default=0.0, help="minimum base-ranking correlation before instability penalty applies")
+    parser.add_argument("--perturb_min_gain", type=float, default=0.0, help="minimum reliability gain required to select a non-base perturbation")
+    parser.add_argument("--perturb_base_min_sep", type=float, default=0.02, help="minimum base pseudo-anomaly minus pseudo-normal separation required to trust candidate selection")
+    parser.add_argument("--perturb_base_min_zgap", type=float, default=0.0, help="minimum normalized base separation required to trust candidate selection")
     
     args = parser.parse_args()
     print(args)
